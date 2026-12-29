@@ -42,8 +42,8 @@ Comprehensive documentation is available in the following files:
 - **Framework:** Next.js 16 (App Router)
 - **Language:** TypeScript (strict mode)
 - **Styling:** Tailwind CSS 4
-- **Chess Engine:** chess.js
-- **Chess UI:** react-chessboard
+- **Chess Engine:** custom rules engine (`lib/chess/rules.ts`), tested against chess.js
+- **Chess UI:** custom 3D board with three.js
 - **Chess Data:** Lichess API
 - **React:** 19.2.0
 

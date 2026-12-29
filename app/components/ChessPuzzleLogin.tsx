@@ -1,30 +1,28 @@
 'use client';
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import React, { useEffect, useRef, useState } from 'react';
-import { Chess, Square } from 'chess.js';
-import { Chessboard } from 'react-chessboard';
-import { uciToMoveArgs } from '../../lib/chess/moves';
+import React, { useEffect, useMemo, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useTranslations } from 'next-intl';
+import { PuzzleSession } from '../../lib/chess/puzzleSession';
+import type { Piece } from '../../lib/chess/rules';
+import type { LichessPuzzleResponse } from '../../lib/types/chess';
+import type { BoardView, Mark } from './chess3d/BoardScene';
+
+// three.js is only downloaded by visitors who choose the puzzle.
+const loadBoard = () => import('./chess3d/ChessBoard3D');
+const ChessBoard3D = dynamic(loadBoard, { ssr: false });
 
 interface ChessPuzzleLoginProps {
   onPuzzleSolved: () => void;
 }
 
-interface LichessPuzzle {
-  game: {
-    id: string;
-    pgn: string;
-  };
-  puzzle: {
-    id: string;
-    rating: number;
-    plays: number;
-    solution: string[];
-    themes: string[];
-    initialPly: number;
-  };
-}
+type Tone = 'info' | 'ok' | 'error';
+const TONE_CLASS: Record<Tone, string> = { info: 'p-yellow', ok: 'p-ok', error: 'p-red' };
+
+/** How long a move stays on the board before the next thing happens. */
+const MOVE_PAUSE_MS = 600;
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const PROMOTION_PIECES = [
   { piece: 'q', white: '\u2655', black: '\u265B', label: 'Queen' },
@@ -41,25 +39,20 @@ const MATRIX_RAIN_COLS = Array.from({ length: 10 }, (_, i) => ({
 
 export default function ChessPuzzleLogin({ onPuzzleSolved }: ChessPuzzleLoginProps) {
   const t = useTranslations('puzzle');
-  const chessGameRef = useRef(new Chess());
-  const chessGame = chessGameRef.current;
-
-  const [chessPosition, setChessPosition] = useState(chessGame.fen());
-  const [moveFrom, setMoveFrom] = useState('');
-  const [optionSquares, setOptionSquares] = useState<Record<string, React.CSSProperties>>({});
-  const [status, setStatus] = useState('');
-  const [solutionIndex, setSolutionIndex] = useState(0);
-  const [puzzleSolution, setPuzzleSolution] = useState<string[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [session, setSession] = useState<PuzzleSession | null>(null);
+  const [pieces, setPieces] = useState<Record<string, Piece>>({});
   const [error, setError] = useState<string | null>(null);
-  const [boardOrientation, setBoardOrientation] = useState<'white' | 'black'>('white');
-  const [puzzleInfo, setPuzzleInfo] = useState<{ rating: number; themes: string[] } | null>(null);
-  const [pendingPromotion, setPendingPromotion] = useState<{ from: string; to: string } | null>(null);
+  const [status, setStatus] = useState<{ text: string; tone: Tone }>({ text: '...', tone: 'info' });
+  const [boardReady, setBoardReady] = useState(false);
+  const [locked, setLocked] = useState(true);
+  const [view, setView] = useState<BoardView>('angled');
+  const [selected, setSelected] = useState<string | null>(null);
   const [lastMove, setLastMove] = useState<{ from: string; to: string } | null>(null);
-  const [wrongMoveSquare, setWrongMoveSquare] = useState<string | null>(null);
+  const [wrongSquare, setWrongSquare] = useState<string | null>(null);
   const [hintSquare, setHintSquare] = useState<string | null>(null);
-  const [boardLocked, setBoardLocked] = useState(false);
+  const [pendingPromotion, setPendingPromotion] = useState<{ from: string; to: string } | null>(null);
   const [loadingLine, setLoadingLine] = useState(0);
+  const isLoading = !session && !error;
 
   const LOADING_FRAMES = [
     t('loadingFrames.connecting'),
@@ -79,189 +72,118 @@ export default function ChessPuzzleLogin({ onPuzzleSolved }: ChessPuzzleLoginPro
   }, [isLoading]);
 
   useEffect(() => {
+    let cancelled = false;
+    void loadBoard(); // start the download while the puzzle is on its way
     async function fetchPuzzle() {
       try {
-        setIsLoading(true);
-        setError(null);
-
         const response = await fetch('https://lichess.org/api/puzzle/daily');
         if (!response.ok) throw new Error('Failed to fetch puzzle');
-
-        const data: LichessPuzzle = await response.json();
-        const game = new Chess();
-        game.loadPgn(data.game.pgn);
-        const history = game.history({ verbose: true });
-        const startFen = game.getHeaders()['FEN'] || undefined;
-        const puzzleGame = new Chess(startFen);
-        const initialPly = data.puzzle.initialPly;
-        for (let i = 0; i < initialPly && i < history.length; i++) {
-          puzzleGame.move(history[i].san);
-        }
-
-        const solution = data.puzzle.solution;
-        if (solution.length > 0) {
-          const setupMoveData = history[initialPly];
-          chessGameRef.current = puzzleGame;
-          setChessPosition(puzzleGame.fen());
-          setPuzzleSolution(solution);
-
-          const opponentColor = puzzleGame.turn();
-          const playerColor = opponentColor === 'w' ? 'b' : 'w';
-          setBoardOrientation(playerColor === 'w' ? 'white' : 'black');
-          setSolutionIndex(0);
-          setPuzzleInfo({ rating: data.puzzle.rating, themes: data.puzzle.themes });
-
-          if (setupMoveData) {
-            setBoardLocked(true);
-            setStatus('...');
-            setTimeout(() => {
-              puzzleGame.move(setupMoveData.san);
-              setChessPosition(puzzleGame.fen());
-              setLastMove({ from: setupMoveData.from, to: setupMoveData.to });
-              setBoardLocked(false);
-              setStatus(playerColor === 'w' ? t('whiteToMove') : t('blackToMove'));
-            }, 500);
-          } else {
-            setStatus(playerColor === 'w' ? t('whiteToMove') : t('blackToMove'));
-          }
-        }
-        setIsLoading(false);
+        const loaded = new PuzzleSession(await response.json() as LichessPuzzleResponse);
+        if (cancelled) return;
+        setPieces(loaded.game.pieces());
+        setSession(loaded);
       } catch (err) {
+        if (cancelled) return;
         console.error('Error fetching puzzle:', err);
         setError(t('connectionFailed'));
-        setIsLoading(false);
       }
     }
     fetchPuzzle();
+    return () => { cancelled = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function isPromotionMove(from: string, to: string): boolean {
-    const piece = chessGameRef.current.get(from as Square);
-    if (!piece || piece.type !== 'p') return false;
-    return (piece.color === 'w' && to[1] === '8') || (piece.color === 'b' && to[1] === '1');
+  // Once the board is on screen, show the opponent's move that sets up the puzzle.
+  useEffect(() => {
+    if (!session || !boardReady) return;
+    const timer = setTimeout(() => {
+      const move = session.playSetup();
+      if (move) setLastMove(move);
+      setPieces(session.game.pieces());
+      setStatus({ text: session.playerColor === 'w' ? t('whiteToMove') : t('blackToMove'), tone: 'info' });
+      setLocked(false);
+    }, MOVE_PAUSE_MS);
+    return () => clearTimeout(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, boardReady]);
+
+  async function grantAccess() {
+    setStatus({ text: t('accessGranted'), tone: 'ok' });
+    await pause(1500);
+    onPuzzleSolved();
   }
 
-  function handleUserMove(from: string, to: string, promotion?: string): boolean {
-    const game = chessGameRef.current;
-    const prevFen = game.fen();
-    const expected = puzzleSolution[solutionIndex];
-    if (!expected) return false;
+  async function playMove(from: string, to: string, promotion?: string) {
+    if (!session) return;
+    const result = session.attempt({ from, to, promotion });
+    if (result === 'illegal') return;
 
-    let move;
-    try {
-      move = game.move({ from: from as Square, to: to as Square, promotion });
-    } catch { return false; }
+    setLocked(true);
+    setHintSquare(null);
+    setPieces(session.game.pieces());
 
-    const playedUci = `${move.from}${move.to}${move.promotion || ''}`;
-    if (playedUci !== expected && `${move.from}${move.to}` !== expected) {
-      setChessPosition(game.fen());
-      setWrongMoveSquare(move.to);
-      setHintSquare(null);
-      setTimeout(() => {
-        game.undo();
-        setStatus(t('wrongMove'));
-        setChessPosition(prevFen);
-        setWrongMoveSquare(null);
-      }, 500);
-      return false;
+    if (result === 'wrong') {
+      setWrongSquare(to);
+      setStatus({ text: t('wrongMove'), tone: 'error' });
+      await pause(MOVE_PAUSE_MS);
+      session.game.undo();
+      setPieces(session.game.pieces());
+      setWrongSquare(null);
+      setLocked(false);
+      return;
     }
 
-    let newIndex = solutionIndex + 1;
-    setChessPosition(game.fen());
     setLastMove({ from, to });
-    setHintSquare(null);
-    setStatus(t('correctMove'));
+    if (result === 'solved') return grantAccess();
 
-    if (newIndex < puzzleSolution.length) {
-      const replyUci = puzzleSolution[newIndex];
-      const replyArgs = uciToMoveArgs(replyUci);
-      setBoardLocked(true);
-      setTimeout(() => {
-        game.move(replyArgs);
-        setChessPosition(game.fen());
-        setLastMove({ from: replyArgs.from, to: replyArgs.to });
-        setBoardLocked(false);
-      }, 500);
-      newIndex += 1;
-    }
+    setStatus({ text: t('correctMove'), tone: 'ok' });
+    await pause(MOVE_PAUSE_MS);
+    const reply = session.playReply();
+    if (reply) setLastMove(reply);
+    setPieces(session.game.pieces());
+    if (session.solved) return grantAccess();
+    setStatus({ text: t('correctContinue', { turn: session.playerColor === 'w' ? t('white') : t('black') }), tone: 'ok' });
+    setLocked(false);
+  }
 
-    setSolutionIndex(newIndex);
-    if (newIndex >= puzzleSolution.length) {
-      setStatus(t('accessGranted'));
-      setTimeout(() => onPuzzleSolved(), 1500);
-    } else {
-      const turn = game.turn() === 'w' ? 'White' : 'Black';
-      setStatus(t('correctContinue', { turn }));
-    }
+  const legalMoves = (from: string) => (locked || pendingPromotion || !session ? [] : session.game.moves(from));
+  const canMove = (square: string) => legalMoves(square).length > 0;
+
+  /** Plays the move, or asks for the promotion piece first. Returns false if it isn't legal. */
+  function tryMove(from: string, to: string): boolean {
+    const move = legalMoves(from).find((m) => m.to === to);
+    if (!move) return false;
+    setSelected(null);
+    if (move.promotion) setPendingPromotion({ from, to });
+    else void playMove(from, to);
     return true;
   }
 
-  function getMoveOptions(square: string) {
-    const moves = chessGame.moves({ square: square as Square, verbose: true });
-    if (moves.length === 0) { setOptionSquares({}); return false; }
-    const newSquares: Record<string, React.CSSProperties> = {};
-    for (const move of moves) {
-      const isCapture = chessGame.get(move.to as Square) && chessGame.get(move.to as Square)?.color !== chessGame.get(square as Square)?.color;
-      newSquares[move.to] = {
-        background: isCapture
-          ? 'radial-gradient(circle, rgba(0,255,65,.15) 85%, transparent 85%)'
-          : 'radial-gradient(circle, rgba(0,255,65,.15) 25%, transparent 25%)',
-        borderRadius: '50%',
-      };
+  function handleClick(square: string) {
+    if (locked || pendingPromotion) return;
+    setHintSquare(null);
+    if (selected && selected !== square && tryMove(selected, square)) return;
+    setSelected(selected !== square && canMove(square) ? square : null);
+  }
+
+  function handleDrop(from: string, to: string | null) {
+    // Dropped back where it was, it stays selected, so that a click can finish the move.
+    if (to === from) return;
+    if (!to || !tryMove(from, to)) setSelected(null);
+  }
+
+  const marks = useMemo(() => {
+    const list: Mark[] = [];
+    if (lastMove) list.push({ square: lastMove.from, kind: 'last' }, { square: lastMove.to, kind: 'last' });
+    if (hintSquare) list.push({ square: hintSquare, kind: 'hint' });
+    if (wrongSquare) list.push({ square: wrongSquare, kind: 'wrong' });
+    if (selected && session) {
+      list.push({ square: selected, kind: 'selected' });
+      const moves = new Map(session.game.moves(selected).map((move) => [move.to, move]));
+      moves.forEach((move, square) => list.push({ square, kind: move.captured ? 'capture' : 'move' }));
     }
-    newSquares[square] = { background: 'rgba(0, 255, 65, 0.25)' };
-    setOptionSquares(newSquares);
-    return true;
-  }
-
-  function handleHint() {
-    const expected = puzzleSolution[solutionIndex];
-    if (!expected) return;
-    setHintSquare(expected.slice(0, 2));
-  }
-
-  function onSquareClick({ square, piece }: { square: string; piece?: string }) {
-    if (boardLocked) return;
-    setHintSquare(null);
-    if (moveFrom === square) { setMoveFrom(''); setOptionSquares({}); return; }
-    if (!moveFrom && piece) { const has = getMoveOptions(square); if (has) setMoveFrom(square); return; }
-    const moves = chessGame.moves({ square: moveFrom as Square, verbose: true });
-    const foundMove = moves.find((m) => m.from === moveFrom && m.to === square);
-    if (!foundMove) { const has = getMoveOptions(square); setMoveFrom(has ? square : ''); return; }
-    if (isPromotionMove(moveFrom, square)) { setPendingPromotion({ from: moveFrom, to: square }); setMoveFrom(''); setOptionSquares({}); return; }
-    handleUserMove(moveFrom, square);
-    setMoveFrom('');
-    setOptionSquares({});
-  }
-
-  function onPieceDrop({ sourceSquare, targetSquare }: { sourceSquare: string; targetSquare: string | null }) {
-    if (boardLocked) return false;
-    setHintSquare(null);
-    if (!targetSquare) return false;
-    if (isPromotionMove(sourceSquare, targetSquare)) { setPendingPromotion({ from: sourceSquare, to: targetSquare }); return false; }
-    const success = handleUserMove(sourceSquare, targetSquare);
-    if (!success) return false;
-    setMoveFrom(''); setOptionSquares({});
-    return true;
-  }
-
-  const mergedSquareStyles: Record<string, React.CSSProperties> = {};
-  if (lastMove) {
-    mergedSquareStyles[lastMove.from] = { background: 'rgba(0, 255, 65, 0.2)' };
-    mergedSquareStyles[lastMove.to] = { background: 'rgba(0, 255, 65, 0.2)' };
-  }
-  if (hintSquare) mergedSquareStyles[hintSquare] = { background: 'rgba(0, 170, 255, 0.45)' };
-  for (const [sq, style] of Object.entries(optionSquares)) mergedSquareStyles[sq] = { ...mergedSquareStyles[sq], ...style };
-  if (wrongMoveSquare) mergedSquareStyles[wrongMoveSquare] = { background: 'rgba(255, 60, 60, 0.5)' };
-
-  const chessboardOptions = {
-    onPieceDrop, onSquareClick, position: chessPosition, squareStyles: mergedSquareStyles,
-    id: 'puzzle-board', boardOrientation, animationDurationInMs: 200,
-    customDarkSquareStyle: { backgroundColor: '#1a2a1a' },
-    customLightSquareStyle: { backgroundColor: '#0f1a0f' },
-    customBoardStyle: { borderRadius: '0px', border: '1px solid #00ff4133', boxShadow: '0 0 20px #00ff4111' },
-  };
+    return list;
+  }, [session, lastMove, hintSquare, wrongSquare, selected]);
 
   const terminalStyles = (
     <style>{`
@@ -350,25 +272,46 @@ export default function ChessPuzzleLogin({ onPuzzleSolved }: ChessPuzzleLoginPro
           <div className="p-phosphor text-center p-fade-in">
             <div className="text-xs p-dim mb-1">$ ./chess-auth --puzzle daily</div>
             <div className="text-lg sm:text-xl p-yellow mb-1">{t('title')}</div>
-            {puzzleInfo && (
+            {session && (
               <div className="text-xs p-dim">
-                <span className="p-blue">{t('rating')}:</span> {puzzleInfo.rating}
+                <span className="p-blue">{t('rating')}:</span> {session.rating}
                 <span className="mx-2">|</span>
                 <span className="p-blue">{t('theme')}:</span>{' '}
-                <span className="capitalize">{puzzleInfo.themes[0] || 'tactical'}</span>
+                <span className="capitalize">{session.themes[0] || 'tactical'}</span>
               </div>
             )}
           </div>
-          <div className="p-fade-in max-w-[min(90vw,500px)] w-full relative" style={{ animationDelay: '0.1s' }}>
-            <Chessboard options={chessboardOptions as any} />
+          <div className="p-fade-in w-full max-w-[min(94vw,760px,80vh)] aspect-[10/9] relative" style={{ animationDelay: '0.1s' }}>
+            {!boardReady && (
+              <div className="absolute inset-0 flex items-center justify-center p-dim text-xs p-loading-pulse">
+                {t('loadingFrames.rendering')}
+              </div>
+            )}
+            {session && (
+              <ChessBoard3D
+                pieces={pieces}
+                marks={marks}
+                side={session.playerColor}
+                view={view}
+                canMove={canMove}
+                onClick={handleClick}
+                onDragStart={(square) => { setHintSquare(null); setSelected(square); }}
+                onDrop={handleDrop}
+                onReady={() => setBoardReady(true)}
+                onError={(err) => {
+                  console.error('Error showing the 3D board:', err);
+                  setError(t('boardFailed'));
+                }}
+              />
+            )}
             {pendingPromotion && (
               <div className="absolute inset-0 bg-black/80 flex items-center justify-center z-10">
                 <div className="border border-[#00ff4133] bg-[#0a0a0a] p-4">
                   <p className="p-blue text-xs mb-3 text-center">{t('selectPromotion')}</p>
                   <div className="flex gap-2">
                     {PROMOTION_PIECES.map(({ piece, white, black, label }) => (
-                      <button key={piece} onClick={() => { const { from, to } = pendingPromotion; setPendingPromotion(null); handleUserMove(from, to, piece); }} className="p-promo-btn" title={label}>
-                        {boardOrientation === 'white' ? white : black}
+                      <button key={piece} onClick={() => { const { from, to } = pendingPromotion; setPendingPromotion(null); void playMove(from, to, piece); }} className="p-promo-btn" title={label}>
+                        {session?.playerColor === 'w' ? white : black}
                       </button>
                     ))}
                   </div>
@@ -377,11 +320,16 @@ export default function ChessPuzzleLogin({ onPuzzleSolved }: ChessPuzzleLoginPro
             )}
           </div>
           <div className="p-phosphor text-center p-fade-in" style={{ animationDelay: '0.2s' }}>
-            <div className={`text-sm font-medium mb-1 ${status.includes('ERROR') || status.includes('ERRORE') || status.includes('FEHLER') ? 'p-red' : status.includes('ACCESS GRANTED') || status.includes('ZUGANG') || status.includes('ACCESSO') ? 'p-ok' : status.includes('[OK]') ? 'p-ok' : 'p-yellow'}`}>
-              {status}
+            <div role="status" className={`text-sm font-medium mb-1 ${TONE_CLASS[status.tone]}`}>
+              {status.text}
             </div>
             <div className="text-xs p-dim mb-3">{t('clickOrDrag')}</div>
-            <button onClick={handleHint} disabled={solutionIndex >= puzzleSolution.length} className="p-hint-btn">--hint</button>
+            <div className="flex gap-2 justify-center">
+              <button onClick={() => setHintSquare(session?.hint() ?? null)} disabled={locked} className="p-hint-btn">--hint</button>
+              <button onClick={() => setView(view === 'top' ? 'angled' : 'top')} className="p-hint-btn">
+                {view === 'top' ? '--view=3d' : '--view=top'}
+              </button>
+            </div>
           </div>
           <div className="text-[10px] p-dim text-center">{t('fetchingFrom')}</div>
         </div>

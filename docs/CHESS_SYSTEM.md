@@ -4,6 +4,27 @@
 
 The chess system is a modular, reusable architecture designed to integrate chess functionality throughout the website in flexible ways. It follows a 3-layer architecture: Logic, Hooks, and UI.
 
+## Puzzle login (3D)
+
+The access page (`app/components/ChessPuzzleLogin.tsx`) uses its own rules engine and 3D board, not `chess.js` or `react-chessboard`. The rest of this document describes the older modules, which no page uses at the moment.
+
+| File | Role |
+|------|------|
+| `lib/chess/rules.ts` | Rules from scratch: legal moves, make and undo, check, mate and draws, FEN, SAN and PGN |
+| `lib/chess/puzzleSession.ts` | One Lichess puzzle: setup move, attempts, replies and hints |
+| `lib/chess/matchPieces.ts` | Pairs the pieces of two positions, so the board can animate between them |
+| `app/components/chess3d/BoardScene.ts` | three.js scene: pieces, marks, camera, and clicks and drags. Knows no rules |
+| `app/components/chess3d/ChessBoard3D.tsx` | React wrapper around the scene |
+| `public/models/chess-set.glb` | The chess set: one mesh for each piece type and board part |
+
+`npm test` checks the engine against published perft counts, and plays random games side by side with `chess.js`.
+
+The set was designed in CAD, with 50 mm squares, Z up, and each piece's origin at the center of its base. To rebuild the GLB from exported STL files:
+
+```bash
+node scripts/stl-to-glb.mjs <folder with the STLs> public/models/chess-set.glb
+```
+
 ## Architecture Layers
 
 ```
